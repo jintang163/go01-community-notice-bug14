@@ -12,8 +12,9 @@ import (
 // ReadService 阅读记录与已读/未读服务。
 //
 // 核心业务规则：
-//   已读 = 存在阅读记录 rr 且 rr.ReadAt >= notice.UpdatedAt
-//   管理员更新通知前移 UpdatedAt，使历史阅读失效 -> 居民回到未读。
+//
+//	已读 = 存在阅读记录 rr 且 rr.ReadAt >= notice.UpdatedAt
+//	管理员更新通知前移 UpdatedAt，使历史阅读失效 -> 居民回到未读。
 type ReadService struct {
 	store store.Store
 	clock Clock
@@ -54,6 +55,12 @@ func (r *ReadService) MarkRead(ctx context.Context, userID, noticeID string) err
 }
 
 // ViewDetail 居民查看通知详情：校验可见性 + 标记已读 + 返回通知。
+//
+// 并发下架的处理：可见性判定（GetNotice）与已读写入（UpsertReadRecord）是
+// 两次独立的加锁调用，管理员可能在其间把通知下架。store.UpsertReadRecord 在
+// 写锁下原子校验通知仍处已发布状态，因此一旦下架先于已读写入发生，
+// recordRead 返回 ErrNotFound，本方法据此返回 404——既不返回内容，也不写入已读记录，
+// 保证下架后的草稿不对居民产生可见或阅读副作用。
 func (r *ReadService) ViewDetail(ctx context.Context, noticeID string, viewer model.User) (model.Notice, error) {
 	notice, err := r.store.GetNotice(ctx, noticeID)
 	if err != nil {
@@ -63,6 +70,7 @@ func (r *ReadService) ViewDetail(ctx context.Context, noticeID string, viewer mo
 		return model.Notice{}, model.ErrNotFound
 	}
 	// 仅居民查看已发布通知才标记已读；管理员查看不产生阅读记录。
+	// recordRead 的 ErrNotFound 指向并发下架，对居民应表现为 404，而非返回已下架内容。
 	if viewer.IsResident() && notice.HasResidentReadState() {
 		if err := r.recordRead(ctx, viewer.ID, noticeID); err != nil {
 			return model.Notice{}, err

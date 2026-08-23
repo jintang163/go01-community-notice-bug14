@@ -358,7 +358,15 @@ func (s *MemoryStore) UpsertReadRecord(ctx context.Context, rr model.ReadRecord)
 		s.mu.Unlock()
 		return model.ReadRecord{}, model.ErrNotFound
 	}
-	if _, ok := s.notices[rr.NoticeID]; !ok {
+	notice, ok := s.notices[rr.NoticeID]
+	if !ok {
+		s.mu.Unlock()
+		return model.ReadRecord{}, model.ErrNotFound
+	}
+	// 草稿/已下架通知不维护居民已读状态：在写锁下原子校验已发布，
+	// 防止并发下架造成"居民查看详情仍返回内容并写入已读记录"的竞态——
+	// 下架走 UpdateNotice 同样持写锁，二者互斥，校验与写入不会被中途状态切换打断。
+	if !notice.IsPublished() {
 		s.mu.Unlock()
 		return model.ReadRecord{}, model.ErrNotFound
 	}

@@ -378,3 +378,79 @@ func TestUpdateNoChangeDoesNotInvalidateRead(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestUpsertReadRecordRejectsDraftNotice 草稿/已下架通知不接受已读写入。
+// 直接在 store 层验证：即使绕过 service 的可见性判定，草稿通知仍被拒绝。
+func TestUpsertReadRecordRejectsDraftNotice(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	draft, _ := env.svc.Notice.Create(ctx, model.NoticeInput{Title: "d", Content: "c"}, env.admin)
+	if draft.Status != model.StatusDraft {
+		t.Fatalf("expected draft, got %s", draft.Status)
+	}
+	if _, err := env.store.UpsertReadRecord(ctx, model.ReadRecord{
+		UserID: env.resident.ID, NoticeID: draft.ID, ReadAt: env.clock.Now(),
+	}); !model.IsNotFound(err) {
+		t.Fatalf("expected not found upserting read on draft, got %v", err)
+	}
+	if c, _ := env.store.CountReadRecordsByNotice(ctx, draft.ID); c != 0 {
+		t.Errorf("expected 0 reads on draft, got %d", c)
+	}
+}
+
+// TestViewDetailNoReadOnConcurrentUnpublish 模拟"居民查看详情期间管理员下架"的并发：
+// 在 GetNotice 之后、UpsertReadRecord 之前把通知下架，ViewDetail 应返回 404 且不写入已读。
+func TestViewDetailNoReadOnConcurrentUnpublish(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	n := env.createPublishedNotice(t, "即将下架的通知")
+
+	// 用一个拦截型 store 模拟并发：首次 GetNotice 返回已发布通知，
+	// 随后立即下架，使 UpsertReadRecord 时通知已为草稿。
+	intercept := &concurrentUnpublishStore{
+		Store:    env.store,
+		noticeID: n.ID,
+		admin:    env.admin,
+		svc:      env.svc,
+		fired:    false,
+	}
+	svc := NewReadService(intercept, env.clock)
+
+	_, err := svc.ViewDetail(ctx, n.ID, env.resident)
+	if !model.IsNotFound(err) {
+		t.Fatalf("expected not found after concurrent unpublish, got %v", err)
+	}
+	if c, _ := env.store.CountReadRecordsByNotice(ctx, n.ID); c != 0 {
+		t.Errorf("expected 0 read records after concurrent unpublish, got %d", c)
+	}
+	// 通知应已处于草稿状态。
+	cur, _ := env.store.GetNotice(ctx, n.ID)
+	if !cur.IsDraft() {
+		t.Errorf("expected notice draft after unpublish, got %s", cur.Status)
+	}
+}
+
+// concurrentUnpublishStore 在第一次 GetNotice 之后、UpsertReadRecord 调用前
+// 注入一次下架操作，模拟居民查看期间管理员并发下架的竞态。
+type concurrentUnpublishStore struct {
+	store.Store
+	noticeID string
+	admin    model.User
+	svc      *Services
+	fired    bool
+}
+
+func (c *concurrentUnpublishStore) GetNotice(ctx context.Context, id string) (model.Notice, error) {
+	n, err := c.Store.GetNotice(ctx, id)
+	if err != nil || id != c.noticeID || c.fired {
+		return n, err
+	}
+	c.fired = true
+	// 在 GetNotice 返回后、调用方走到 UpsertReadRecord 前，先下架通知。
+	// Unpublish 走 store.UpdateNotice 持写锁，确保状态切换在已读写入之前落定。
+	if _, e := c.svc.Notice.Unpublish(ctx, id, c.admin); e != nil {
+		// 失败说明已被其它操作下架，不影响测试意图。
+		_ = e
+	}
+	return n, nil
+}

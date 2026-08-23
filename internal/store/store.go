@@ -48,6 +48,8 @@ type Store interface {
 	// ---- 阅读记录 ----
 
 	// UpsertReadRecord 插入或更新阅读记录（按 UserID+NoticeID 唯一）。
+	// 仅当通知当前为已发布状态时才接受阅读记录；草稿或已下架通知返回 ErrNotFound，
+	// 以在写锁下原子地阻断"居民查看详情期间被并发下架"导致的越权已读写入。
 	UpsertReadRecord(ctx context.Context, rr model.ReadRecord) (model.ReadRecord, error)
 	// GetReadRecord 查询单条阅读记录。
 	GetReadRecord(ctx context.Context, userID, noticeID string) (model.ReadRecord, error)
